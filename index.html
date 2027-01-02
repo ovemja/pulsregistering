@@ -25,7 +25,8 @@ svg text{fill:var(--dim);font-size:13px}
 button{min-height:48px;padding:8px;font:inherit;font-weight:600;border:1px solid var(--line);border-radius:8px;background:none;color:inherit}
 button:focus-visible{outline:3px solid var(--red);outline-offset:2px}
 button:disabled{opacity:.45}
-#kople{grid-column:1/-1;background:var(--red);color:var(--on);border:0}
+#kople,#tom{grid-column:1/-1}
+#kople{background:var(--red);color:var(--on);border:0}
 </style>
 </head>
 <body>
@@ -46,7 +47,6 @@ button:disabled{opacity:.45}
   <button id="kople">Kople til</button>
   <button id="lagre" disabled>Lagre CSV</button>
   <button id="kopier" disabled>Kopier CSV</button>
-  <button id="demo">Start demo</button>
   <button id="tom" disabled>Slett målingar</button>
 </div>
 <p class="dim">Målingane ligg berre i denne fana til du lagrar dei. RMSSD er rekna av dei siste 60 intervalla utan filtrering av målefeil, og er ikkje til medisinsk bruk.</p>
@@ -54,11 +54,15 @@ button:disabled{opacity:.45}
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const logg = [];        // {tid, kjelde, puls, rr}
+const logg = [];        // {tid, belte, segment, pakke, puls, rr}
 let siste = [];         // siste 60 R-R-intervall i ms
 let antalRR = 0, utanRR = 0;
+let segment = 0;        // aukar ved kvar tilkopling, så brot er synlege i CSV
+let pakke = 0;          // løpenummer for mottekne pakkar
 let eining = null, maaling = null, vilVereTilkopla = false;
-let demoTimer = null, skjermlaas = null;
+let okt = 0;            // aukar ved kvart trykk på «Kople til»
+let proverIgjen = 0;    // økta som held på å kople til att, elles 0
+let skjermlaas = null;
 
 const status = tekst => $("status").textContent = tekst;
 
@@ -85,12 +89,13 @@ function rmssd(a) {
 }
 
 // Blir kalla for kvar pakke. Legg eigen kode her.
-function nyPakke(dv, kjelde) {
+function nyPakke(dv) {
   let d;
   try { d = tolkPakke(dv); } catch { return; }      // ugyldig pakke
   const tid = new Date().toISOString();
-  if (d.rr.length) for (const rr of d.rr) logg.push({ tid, kjelde, puls: d.puls, rr });
-  else logg.push({ tid, kjelde, puls: d.puls, rr: null });
+  const belte = (eining?.name || "ukjend").replace(/[,"\r\n]/g, " ");
+  pakke++;
+  for (const rr of d.rr.length ? d.rr : [null]) logg.push({ tid, belte, segment, pakke, puls: d.puls, rr });
 
   antalRR += d.rr.length;
   utanRR = d.rr.length ? 0 : utanRR + 1;
@@ -100,10 +105,17 @@ function nyPakke(dv, kjelde) {
   if (d.rr.length) $("rr").textContent = Math.round(d.rr.at(-1));
   visTal();
 
-  const namn = kjelde === "demo" ? "Demo med oppdikta data" : `Tilkopla ${eining?.name || "pulsbelte"}`;
+  const namn = `Tilkopla ${eining?.name || "pulsbelte"}`;
   if (d.hudkontakt === false) status(`${namn}. Beltet melder manglande hudkontakt.`);
   else if (utanRR >= 10) status(`${namn}. Får puls, men ikkje R-R. Kople beltet frå klokke og Garmin Connect, og prøv på nytt.`);
   else status(`${namn}.`);
+}
+
+// Fjern gamle verdiar frå skjermen. Loggen blir ikkje rørt.
+function nullstill() {
+  siste = []; utanRR = 0;
+  $("puls").textContent = $("rr").textContent = "–";
+  visTal();
 }
 
 function visTal() {
@@ -127,33 +139,42 @@ function teikn() {
 }
 
 // --- Bluetooth ---
-const vedMaaling = e => nyPakke(e.target?.value ?? maaling.value, "belte");
+const vedMaaling = e => nyPakke(e.target?.value ?? maaling.value);
 
-async function opneSamband() {
-  const server = await eining.gatt.connect();
+async function opneSamband(belte) {
+  const server = await belte.gatt.connect();
   const teneste = await server.getPrimaryService("heart_rate");
+  const ny = await teneste.getCharacteristic("heart_rate_measurement");
+  if (!vilVereTilkopla || belte !== eining) {       // brukaren kopla frå medan vi venta
+    belte.gatt.disconnect();
+    throw new Error("Avbrote");
+  }
   maaling?.removeEventListener?.("characteristicvaluechanged", vedMaaling);
-  maaling = await teneste.getCharacteristic("heart_rate_measurement");
+  maaling = ny;
   maaling.addEventListener("characteristicvaluechanged", vedMaaling);
-  siste = []; utanRR = 0;                           // ikkje rekn HRV på tvers av brot
+  segment++;
   await maaling.startNotifications();
 }
 
 async function vedBrot() {
-  if (!vilVereTilkopla) return;
-  for (let i = 1; i <= 10 && vilVereTilkopla; i++) {
+  if (!vilVereTilkopla || proverIgjen === okt) return;
+  const mi = proverIgjen = okt;
+  const gjeld = () => vilVereTilkopla && mi === okt; // usant etter «Kople frå» eller ny «Kople til»
+  nullstill();
+  for (let i = 1; i <= 10 && gjeld(); i++) {
     status(`Mista sambandet. Prøver på nytt (${i} av 10) …`);
     await new Promise(r => setTimeout(r, 2000));
-    if (!vilVereTilkopla) return;
-    try { await opneSamband(); status("Tilkopla igjen. Ventar på data …"); return; } catch {}
+    if (!gjeld() || eining.gatt.connected) break;
+    try { await opneSamband(eining); status("Tilkopla igjen. Ventar på data …"); break; }
+    catch { if (gjeld()) eining.gatt.disconnect(); }
   }
-  if (vilVereTilkopla) { kopleFraa(); status("Fekk ikkje kontakt igjen. Trykk «Kople til»."); }
+  if (proverIgjen === mi) proverIgjen = 0;
+  if (gjeld() && !eining.gatt.connected) { kopleFraa(); status("Fekk ikkje kontakt igjen. Trykk «Kople til»."); }
 }
 
 async function kopleTil() {
   if (!window.isSecureContext) return status("Bluetooth krev at sida er opna med https.");
   if (!navigator.bluetooth) return status("Nettlesaren støttar ikkje Web Bluetooth. På iPhone må sida opnast i Bluefy, på Android i Chrome.");
-  stoppDemo();
   $("kople").disabled = true;
   try {
     eining?.removeEventListener?.("gattserverdisconnected", vedBrot);
@@ -162,21 +183,23 @@ async function kopleTil() {
       optionalServices: ["heart_rate"]
     });
     status("Koplar til …");
-    await opneSamband();
     eining.addEventListener("gattserverdisconnected", vedBrot);
-    vilVereTilkopla = true;
+    vilVereTilkopla = true; okt++;
+    await opneSamband(eining);
     $("kople").textContent = "Kople frå";
     status("Tilkopla. Ventar på data …");
     haldSkjermPaa();
   } catch (e) {
-    if (eining?.gatt?.connected) eining.gatt.disconnect();
+    vilVereTilkopla = false;
+    eining?.gatt?.disconnect();
     status(e.name === "NotFoundError" ? "Ikkje noko belte valt." : `Tilkoplinga feila: ${e.message}`);
   } finally { $("kople").disabled = false; }
 }
 
 function kopleFraa() {
   vilVereTilkopla = false;
-  if (eining?.gatt?.connected) eining.gatt.disconnect();
+  eining?.gatt?.disconnect();                       // stoppar òg eit forsøk som er i gang
+  nullstill();
   $("kople").textContent = "Kople til";
   skjermlaas?.release().catch(() => {}); skjermlaas = null;
   try { navigator.bluetooth.setScreenDimEnabled?.(false); } catch {}
@@ -192,32 +215,9 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && vilVereTilkopla) haldSkjermPaa();
 });
 
-// --- Demo: lagar ekte pakkeformat med oppdikta tal ---
-function startDemo() {
-  if (vilVereTilkopla) kopleFraa();
-  siste = []; utanRR = 0;
-  let n = 0;
-  demoTimer = setInterval(() => {
-    const ms = 900 + 60 * Math.sin(n++ / 3) + 30 * (Math.random() - .5);
-    const dv = new DataView(new ArrayBuffer(4));
-    dv.setUint8(0, 0x10); dv.setUint8(1, Math.round(60000 / ms));
-    dv.setUint16(2, Math.round(ms * 1.024), true);
-    nyPakke(dv, "demo");
-  }, 900);
-  $("demo").textContent = "Stopp demo";
-  status("Demo med oppdikta data.");
-}
-function stoppDemo() {
-  if (!demoTimer) return;
-  clearInterval(demoTimer); demoTimer = null;
-  $("demo").textContent = "Start demo";
-  siste = [];
-  status("Demo stoppa.");
-}
-
 // --- Eksport ---
-const csv = () => "mottatt,kjelde,puls,rr_ms\n" +
-  logg.map(r => `${r.tid},${r.kjelde},${r.puls},${r.rr === null ? "" : r.rr.toFixed(1)}`).join("\n") + "\n";
+const csv = () => "mottatt,belte,segment,pakke,puls,rr_ms\n" +
+  logg.map(r => `${r.tid},${r.belte},${r.segment},${r.pakke},${r.puls},${r.rr === null ? "" : r.rr.toFixed(1)}`).join("\n") + "\n";
 
 $("lagre").onclick = async () => {
   const namn = `puls_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-")}.csv`;
@@ -248,12 +248,10 @@ $("tom").onclick = () => {
     return;
   }
   ferdig();
-  logg.length = 0; siste = []; antalRR = 0;
-  $("puls").textContent = $("rr").textContent = "–";
-  visTal();
+  logg.length = 0; antalRR = 0;
+  nullstill();
 };
 $("kople").onclick = () => vilVereTilkopla ? kopleFraa() : kopleTil();
-$("demo").onclick = () => demoTimer ? stoppDemo() : startDemo();
 addEventListener("beforeunload", e => { if (logg.length) e.preventDefault(); });
 addEventListener("resize", teikn);
 teikn();
